@@ -2,15 +2,15 @@
 
 A real-time multiplayer draw-and-guess game. Every finished drawing becomes a unique item that players own and can trade for coins in a player marketplace.
 
-It's a portfolio project for backend internship interviews, so depth, correctness and explainability matter more than features or polish. It focuses on three parts. The first two are built deep, measured and documented; the third is next:
+It's a portfolio project for backend internship interviews, so depth, correctness and explainability matter more than features or polish. It focuses on three parts, each built deep, measured and documented:
 
 1. **Game-server reliability:** one owner per room, resume without missing events, failover when a server dies, and a drain when it stops.
 2. **Marketplace correctness:** a double-entry coin ledger, ownership that moves with the coins in one transaction, idempotent payments.
-3. **Scale** (Stage 6, next): a live-stream room where thousands of viewers watch one drawer.
+3. **Scale:** a live-stream room where thousands of viewers watch one drawer, a hot wallet for their tips, flash sales that never oversell, and the ledger at millions of rows.
 
 ## Status
 
-Milestones M1 to M5 are done: the game, the drawing pipeline, the economy, and production readiness. It runs locally in Docker Compose and in AWS (ECS on Fargate, one EC2 data host) with Terraform. Stage 6, scale and depth, is next. The [roadmap](docs/roadmap.md) has every task and its evidence.
+Milestones M1 to M6 are done: the game, the drawing pipeline, the economy, production readiness, and scale and depth. It runs locally in Docker Compose and in AWS (ECS on Fargate, one EC2 data host) with Terraform, and its data survives from one AWS session to the next through a verified backup and restore. The [roadmap](docs/roadmap.md) has every task and its evidence.
 
 What that means in practice:
 
@@ -26,7 +26,16 @@ What that means in practice:
   - royalties for co-authors;
   - match rewards;
   - Stripe coin packs (test mode);
-  - signed webhooks for developers.
+  - signed webhooks for developers;
+  - tips from viewers, held in a sharded escrow and paid to the drawers once per round;
+  - limited drops: a set number of editions on sale at a set time, with a lottery waiting room.
+- **Live rooms:** relays fan one room out to thousands of viewers, who guess too. Flink counts their top guesses and flags wash trading in the marketplace.
+- **Data at scale:**
+  - about 5 million seeded rows, with queries tuned by `EXPLAIN`;
+  - the ledger partitioned by month;
+  - a read replica that still shows users their own writes;
+  - Elasticsearch search over drawings and listings;
+  - a Redis cache for the gallery.
 - **Security:**
   - Google sign-in with RS256 tokens and rotating refresh tokens;
   - short-lived join tickets for WebSockets;
@@ -34,7 +43,8 @@ What that means in practice:
 - **Operations:**
   - traces, metrics and logs from every service in Grafana;
   - dashboards and alert rules as code, with alerts to Discord, and runbooks;
-  - load tests, failover drills, Lighthouse.
+  - SLOs with burn-rate alerts, and tail sampling of traces;
+  - load tests, failover drills, a timed alert fire drill, Lighthouse.
 
 ## Architecture
 
@@ -44,10 +54,12 @@ flowchart LR
   gw --> auth["auth<br/>Python, FastAPI"]
   gw --> lobby["lobby<br/>Go"]
   gw -->|WebSocket| game["game-server ×2<br/>Go"]
+  gw -->|WebSocket, viewers| relay["relay ×2<br/>Go, live rooms"]
   gw --> assets["assets<br/>Django + Celery"]
   gw --> market["marketplace<br/>Java, Spring Boot"]
   gw --> notifier["notifier<br/>Go"]
   lobby <-->|gRPC: allocate, heartbeat| game
+  lobby <-->|gRPC: heartbeat| relay
   assets -->|moderate| ai["ai<br/>FastAPI"]
 
   game -->|RoundFinished, MatchFinished| kafka[("Kafka")]
@@ -58,9 +70,13 @@ flowchart LR
   market -->|sales, coins| kafka
   auth -->|CredentialsRevoked| kafka
   kafka --> notifier
+  relay -->|viewer guesses| kafka
+  kafka --> analytics["analytics<br/>Java, Flink"]
+  analytics -->|top guesses, wash-trade flags| kafka
 
   game --- redis[("Redis<br/>rooms, leases")]
   lobby --- redis
+  relay -->|read room streams| redis
   game -->|stroke logs| s3[("S3<br/>round-logs, drawings")]
   assets --- s3
   auth --- pg[("Postgres<br/>a database per service")]
@@ -68,11 +84,13 @@ flowchart LR
   market --- pg
   notifier --- pg
   assets --- mongo[("MongoDB<br/>replays")]
+  assets --- es[("Elasticsearch<br/>search")]
 ```
 
 - **Each service owns its data.** It reaches another service's data only through Kafka events, gRPC or HTTP. The one exception is deliberate: assets reads the stroke logs the game server wrote (a claim check).
 - **The game server is authoritative.** A room is one actor goroutine. It writes every event to a Redis stream under a lease with a fencing token before broadcasting it, so another server can take the room over exactly where it stopped.
 - **Money moves in Postgres transactions.** A purchase moves coins and ownership together, and an idempotency key makes a retry a no-op. The events after it leave through an outbox.
+- **Viewers never touch a room's state.** A relay reads the room's Redis stream and fans it out; only the room's owner writes, so live rooms leave the game's write path as it was.
 - **Telemetry:** every service, the gateway and the browser send traces, metrics and logs over OTLP to one collector, with Grafana, Tempo, Loki and Prometheus behind it.
 
 The [design doc](docs/design-doc.md) explains every choice; the [ADRs](docs/adr/) record the decisions.
@@ -111,13 +129,19 @@ The [design doc](docs/design-doc.md) explains every choice; the [ADRs](docs/adr/
 |---|---|---|
 | A server stopped in AWS under an 80-room load | players disconnected for 0.5 to 2.0 s with the drain, against 16 to 17.5 s before it (41 rooms moved within 6.8 s) | [performance](docs/performance.md#2-failover-under-load) |
 | A server killed, local | players back in 8.1 to 8.3 s (the 6-second detection, then the move); 12.9 s with the servers capped at 0.25 CPU | [performance](docs/performance.md#2-failover-under-load) |
-| Stroke fan-out in AWS, 10 rooms | p95 24 ms; a 0.25-vCPU game server holds about 20 to 40 rooms | [performance](docs/performance.md#1-the-game-under-load-task-53) |
+| Stroke fan-out in AWS | 80 rooms on two 1-vCPU game servers: p95 39 ms. A 0.25-vCPU server holds about 20 to 40 rooms | [performance](docs/performance.md#1-the-game-under-load-task-53) |
+| One live room in AWS | 5,000 viewers on two relays, broadcast p99 240 ms (target 250 ms) | [performance](docs/performance.md#6-the-live-room-task-61c) |
+| Tips to one drawer | 987 tips/s with p99 147 ms through the escrow, against 361 tips/s and 521 ms when each tip locks the drawer's balance | [performance](docs/performance.md#8-tips-the-hot-wallet-task-63) |
+| A flash sale | 1,000 buyers for 100 editions, three runs: exactly 100 sold each time. A test with Redis made to hand out every edition three times still sells none twice | [performance](docs/performance.md#9-limited-drops-task-68) |
+| Reconciliation on about 5 million rows | 2.4 to 3.1 s before tuning, 1.6 s after (monthly partitions with closed-month totals, a covering index) | [performance](docs/performance.md#7-data-scale-task-66) |
+| The gallery cache | ceiling from about 186 to about 290 requests a second; Postgres reads per request from 0.97 to 0.16 | [performance](docs/performance.md#11-the-gallery-cache-task-67b) |
+| Restoring a backup into a new AWS stack | 185 s for every database and the drawings, every row count matching | [performance](docs/performance.md#5-backup-and-restore-task-610) |
 | Lighthouse in AWS (mobile) | performance 1.00, LCP 1.2 s, CLS 0 | [performance](docs/performance.md#3-the-web-app-task-54) |
 | A cold AWS stack | about 9 minutes up, 5 down | [performance](docs/performance.md#4-aws-sessions) |
 
 ## Run it locally
 
-**You need** Docker with at least 8 GB for its VM. That's all for running the stack. The tests and drills also need Go 1.27, JDK 25, `uv`, Node 24 and the Buf CLI ([docs/setup.md](docs/setup.md) has the exact versions).
+**You need** Docker with at least 8 GB for its VM (11 GB with the `live` and `analytics` profiles, 12 GB with `search` too). That's all for running the stack. The tests and drills also need Go 1.27, JDK 25, `uv`, Node 24 and the Buf CLI ([docs/setup.md](docs/setup.md) has the exact versions).
 
 1. **Optional, for sign-in:** create a Google OAuth client of type "Web application".
    - Redirect URI: `http://localhost:8080/api/auth/google/callback`.
@@ -143,6 +167,8 @@ The [design doc](docs/design-doc.md) explains every choice; the [ADRs](docs/adr/
 
 4. **Open it:** the app at http://localhost:8080 and Grafana at http://localhost:3000 (dashboards in the "Doodle Arena" folder).
 5. **Stop it** with `make down`. Data stays in Docker volumes.
+
+Three parts are opt-in profiles: `PROFILES=live` adds the relays (live rooms), `analytics` adds Flink, and `search` adds Elasticsearch. `PROFILES=live,analytics,search make up` runs everything, as CI does.
 
 To play without Google, `node scripts/drills/web-seats.mts` plays a bot-only match with the web app's own client (Node 24).
 
@@ -185,7 +211,10 @@ While the stack is up:
 | `make telemetry-check` / `make alerts-check` | A request's trace and logs reach Grafana / every dashboard, alert rule and the contact point load and evaluate |
 | `make pipeline-check` | A round becomes an approved, stored, announced drawing |
 | `make kafka-acl-check` / `make data-acl-check` | Kafka, Redis and S3 refuse what each service must not do |
+| `make tips-check` / `make drops-check` / `make wash-check` / `make search-check` | Tips, limited drops, wash-trading detection and search, each end to end |
+| `make seed` / `make explain` | About 5 million rows in the local Postgres (once) / `EXPLAIN (ANALYZE, BUFFERS)` of the main queries |
 | `make loadtest` / `make loadtest-smoke` | k6: up to 80 four-player rooms over 12 minutes / two rooms for a minute |
+| `make loadtest-live`, `loadtest-tips`, `loadtest-drops`, `loadtest-gallery` | k6: one live room with 2,000 viewers / a tip storm / a flash sale / the gallery |
 | `make lighthouse` | Lighthouse against the production web image (or AWS with `GATEWAY`) |
 | `make proto` | Lint `proto/` and regenerate the Go, Java and Python code |
 | `uv run --project services/auth --with websockets python scripts/drills/failover.py kill\|pause\|stop` | Bots play while the room's server is killed, frozen or stopped; reports the resume |
